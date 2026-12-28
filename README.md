@@ -1,2 +1,2 @@
 # leis2md
-Converter leis nos mais diversos formatos (txt, html, pdf) para markdown
+Converter leis brasileiras nos mais diversos formatos (txt, html, pdf) para markdown.
