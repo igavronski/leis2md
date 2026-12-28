@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from formatar_lei_html import (
+from _formatar_lei_html import (
     converter_html_para_markdown,
     extrair_texto_de_html,
     ler_arquivo_html,
