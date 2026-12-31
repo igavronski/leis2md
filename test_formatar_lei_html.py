@@ -138,6 +138,190 @@ class TestFormatarLeiHTML(unittest.TestCase):
             resultado = converter_html_para_markdown(conteudo)
             self.assertIn("###### Art. 1º\nAção e proteção à saúde.", resultado)
 
+    def test_preserva_cabecalho_de_dispositivos_revogados(self):
+        html_input = """
+        <p>X - às parcerias vigentes.
+          <a href="#x">(Incluído pela Lei nº 13.204, de 2015)</a>
+        </p>
+        <p><strike>Art. 25. É permitida a atuação em rede.</strike>
+          <a href="#r">(Revogado pela Lei nº 13.204, de 2015)</a>
+        </p>
+        <p><span style="text-decoration:line-through">I - primeira regra revogada;</span>
+          <a href="#r">( Revogado pela Lei nº 13.204, de 2015)</a>
+        </p>
+        <p><s>a) <i> </i> alínea revogada;</s> (Revogada pela Lei nº 13.204, de 2015)</p>
+        <p><del>§ 2º
+          parágrafo revogado.</del> (Revogado pela Lei nº 13.204, de 2015)</p>
+        <p><strike>Parágrafo único. Texto revogado do parágrafo único.</strike> (Revogado pela Lei nº 13.204, de 2015)</p>
+        """
+        resultado = converter_html_para_markdown(html_input)
+        self.assertNotIn("atuação em rede", resultado)
+        self.assertNotIn("primeira regra revogada", resultado)
+        self.assertNotIn("alínea revogada", resultado)
+        self.assertNotIn("parágrafo revogado", resultado)
+        self.assertNotIn("Texto revogado do parágrafo único", resultado)
+        self.assertIn("###### Art. 25.\n(Revogado pela Lei nº 13.204, de 2015)", resultado)
+        self.assertIn("  * **I —** ( Revogado pela Lei nº 13.204, de 2015)", resultado)
+        self.assertIn("a) (Revogada pela Lei nº 13.204, de 2015)", resultado)
+        self.assertIn("* **§ 2º** (Revogado pela Lei nº 13.204, de 2015)", resultado)
+        self.assertIn("* **Parágrafo único.** (Revogado pela Lei nº 13.204, de 2015)", resultado)
+
+    def test_nao_duplica_cabecalho_quando_redacao_substituida(self):
+        html_input = """
+        <p><span style="text-decoration:line-through">Art. 45. Texto antigo.</span></p>
+        <p>Art. 45. Texto novo. (Redação dada pela Lei nº 13.204, de 2015)</p>
+        <p><span style="text-decoration:line-through">I - item antigo;</span></p>
+        <p>I - item novo; (Redação dada pela Lei nº 13.204, de 2015)</p>
+        """
+        resultado = converter_html_para_markdown(html_input)
+        self.assertEqual(resultado.count("###### Art. 45."), 1)
+        self.assertEqual(resultado.count("  * **I —**"), 1)
+        self.assertNotIn("Texto antigo", resultado)
+        self.assertNotIn("item antigo", resultado)
+        self.assertIn("Texto novo. (Redação dada pela Lei nº 13.204, de 2015)", resultado)
+
+    def test_nao_preserva_referencia_minuscula_art_em_tachado(self):
+        html_input = (
+            "<p><strike>art. 34 da Lei nº 8.666, de 1993.</strike> "
+            "(Revogado pela Lei nº 13.204, de 2015)</p>"
+        )
+        resultado = converter_html_para_markdown(html_input)
+        self.assertEqual(resultado, "(Revogado pela Lei nº 13.204, de 2015)")
+
+    def test_observacao_nao_quebra_linha_apos_pontuacao(self):
+        html_input = """
+        <p>Art. 2º Definições:</p>
+        <p>
+          <span>I - organização da sociedade civil;</span>
+          <font color="#800000">
+            <a href="#r">(Redação dada pela Lei nº 13.204, de 2015)</a>
+          </font>
+        </p>
+        <p>
+          <span>II - aprovação com ressalvas; ou</span>
+          <a href="#r">(Incluído pela Lei nº 13.204, de 2015)</a>
+        </p>
+        <p>
+          <span>Art. 3º É obrigação da família.</span>
+          <a href="#v">(Vigência)</a>
+        </p>
+        """
+        resultado = converter_html_para_markdown(html_input)
+        self.assertIn(
+            "  * **I —** organização da sociedade civil; (Redação dada pela Lei nº 13.204, de 2015)",
+            resultado,
+        )
+        self.assertIn(
+            "  * **II —** aprovação com ressalvas; ou (Incluído pela Lei nº 13.204, de 2015)",
+            resultado,
+        )
+        self.assertIn("###### Art. 3º\nÉ obrigação da família. (Vigência)", resultado)
+
+    def test_observacao_em_texto_puro_nao_vaza_para_proximo_dispositivo(self):
+        from _formatar_lei_html import limpar_e_formatar_lei
+
+        texto = (
+            "Art. 1º Caput:\n"
+            "VII - (revogado);\n"
+            "(Redação dada pela Lei nº 13.204, de 2015) a) item seguinte;\n"
+            "(Incluído pela Lei nº 13.204, de 2015)\n"
+            "Parágrafo único.\n"
+            "(Revogado)."
+        )
+        resultado = limpar_e_formatar_lei(texto)
+        self.assertIn(
+            "  * **VII —** (revogado); (Redação dada pela Lei nº 13.204, de 2015)",
+            resultado,
+        )
+        self.assertIn("a) item seguinte; (Incluído pela Lei nº 13.204, de 2015)", resultado)
+        self.assertIn("* **Parágrafo único.** (Revogado).", resultado)
+
+    def test_formatar_lei_txt_observacoes(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "formatar_lei_txt",
+            Path(__file__).resolve().parent / "_formatar-lei.py",
+        )
+        modulo = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(modulo)
+
+        texto = (
+            "Art. 1º Caput:\n"
+            "I - primeiro item;\n"
+            "(Redação dada pela Lei nº 13.204, de 2015)\n"
+            "II - segundo item:\n"
+            "(Incluído pela Lei nº 13.204, de 2015) a) alínea;\n"
+            "(Revogada)."
+        )
+        resultado = modulo.limpar_e_formatar_lei(texto)
+        self.assertIn(
+            "  * **I —** primeiro item; (Redação dada pela Lei nº 13.204, de 2015)",
+            resultado,
+        )
+        self.assertIn(
+            "  * **II —** segundo item: (Incluído pela Lei nº 13.204, de 2015)",
+            resultado,
+        )
+        self.assertIn("a) alínea; (Revogada).", resultado)
+
+    def test_formatar_lei_txt_remove_tachado_e_preserva_revogado(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "formatar_lei_txt",
+            Path(__file__).resolve().parent / "_formatar-lei.py",
+        )
+        modulo = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(modulo)
+
+        texto = (
+            "PORTARIA GM/MS N° 1.604, DE 18 DE OUTUBRO DE 2023\n\n"
+            "~~Art. 1º Redação antiga substituída.~~\n\n"
+            "Art. 1º Redação nova vigente.\n\n"
+            "~~Art. 2º Artigo revogado inteiro.~~\n\n"
+            "[(Revogado pela Lei nº 13.204, de 2015)](http://exemplo.gov.br)\n\n"
+            "~~Parágrafo único.\nTexto revogado do parágrafo.~~\n\n"
+            "[(Revogado pela Lei nº 13.204, de 2015)](http://exemplo.gov.br)\n\n"
+            "~~I - inciso revogado;~~\n"
+            "(Revogado pela Lei nº 13.204, de 2015)\n\n"
+            "§ 1° Parágrafo com símbolo de grau."
+        )
+        resultado = modulo.limpar_e_formatar_lei(texto)
+        self.assertIn("# PORTARIA GM/MS N° 1.604, DE 18 DE OUTUBRO DE 2023", resultado)
+        self.assertNotIn("~~", resultado)
+        self.assertNotIn("Redação antiga substituída", resultado)
+        self.assertNotIn("Artigo revogado inteiro", resultado)
+        self.assertNotIn("Texto revogado do parágrafo", resultado)
+        self.assertNotIn("inciso revogado", resultado)
+        self.assertEqual(resultado.count("###### Art. 1º"), 1)
+        self.assertIn("###### Art. 2º\n(Revogado pela Lei nº 13.204, de 2015)", resultado)
+        self.assertIn("* **Parágrafo único.** (Revogado pela Lei nº 13.204, de 2015)", resultado)
+        self.assertIn("  * **I —** (Revogado pela Lei nº 13.204, de 2015)", resultado)
+        self.assertIn("* **§ 1°** Parágrafo com símbolo de grau.", resultado)
+
+    def test_consistencia_limpar_e_formatar_lei_entre_scripts(self):
+        import importlib.util
+        from _formatar_lei_html import limpar_e_formatar_lei as fmt_html_fn
+
+        spec = importlib.util.spec_from_file_location(
+            "formatar_lei_txt",
+            Path(__file__).resolve().parent / "_formatar-lei.py",
+        )
+        modulo = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(modulo)
+
+        texto = (
+            "PORTARIA GM/MS N° 1.604, DE 18 DE OUTUBRO DE 2023\n\n"
+            "Art. 1º Caput:\n"
+            "I - primeiro item;\n"
+            "(Redação dada pela Lei nº 13.204, de 2015)\n"
+            "§ 1° Texto do parágrafo.\n"
+            "Parágrafo único. Texto do parágrafo único.\n"
+            "(Vigência)"
+        )
+        self.assertEqual(modulo.limpar_e_formatar_lei(texto), fmt_html_fn(texto))
+
 
 if __name__ == "__main__":
     unittest.main()

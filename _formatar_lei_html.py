@@ -8,24 +8,44 @@ from pathlib import Path
 
 
 class LeiHTMLParser(HTMLParser):
-    """Extrai texto limpo de HTML jurídico, ignorando textos tachados (tags e CSS) e scripts."""
+    """Extrai texto limpo de HTML jurídico, ignorando textos tachados (tags e CSS) e scripts.
 
-    IGNORED_TAGS = {"strike", "s", "del", "script", "style", "head", "title", "noscript"}
+    Quando um bloco tachado começa com um cabeçalho estrutural (ex.: Art. 25., § 1º, I -, a))
+    e é seguido de anotação de revogação/supressão, o cabeçalho é preservado para evitar
+    ambiguidade na leitura do dispositivo revogado.
+    """
+
+    IGNORED_TAGS = {"script", "style", "head", "title", "noscript"}
+    STRIKE_TAGS = {"strike", "s", "del"}
     VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
     BLOCK_TAGS = {
         "p", "div", "br", "tr", "td", "th", "h1", "h2", "h3", "h4", "h5", "h6",
         "blockquote", "li", "hr", "table", "center"
     }
     LINE_THROUGH_RE = re.compile(r"text-decoration(?:-line)?\s*:\s*[^;]*\bline-through\b", re.IGNORECASE)
+    REVOGACAO_RE = re.compile(r"^\(\s*(?:revogad[oa]|suprimid[oa])\b", re.IGNORECASE)
+    CABECALHO_DISPOSITIVO_RE = re.compile(
+        r"^\s*("
+        r"Art\.\s*\d+[º°]?[A-Za-z-]*\.?"
+        r"|Par[áa]grafo\s+[ÚúUu]nico\.?"
+        r"|§\s*\d+[º°]?[A-Za-z-]*\.?"
+        r"|[IVXLCDM]+(?:-[A-Z])?\s*[-–—]"
+        r"|[a-z]\)"
+        r"|\d+\."
+        r"|(?:T[ÍI]TULO|CAP[ÍI]TULO|LIVRO|SE[ÇC][ÃA]O|SUBSE[ÇC][ÃA]O|PARTE)\s+[IVXLCDM\d]+"
+        r")(?=\s|$)"
+    )
 
     def __init__(self):
         super().__init__(convert_charrefs=False)
-        self._ignore_stack: list[tuple[str, bool]] = []
+        self._stack: list[tuple[str, bool, bool]] = []
         self._ignore_depth = 0
-        self._parts: list[str] = []
+        self._strike_depth = 0
+        self._current_block: list[tuple[bool, str]] = []
+        self._lines: list[str] = []
 
-    def _is_ignored_element(self, tag: str, attrs) -> bool:
-        if tag in self.IGNORED_TAGS:
+    def _is_strike_element(self, tag: str, attrs) -> bool:
+        if tag in self.STRIKE_TAGS:
             return True
         for attr_name, attr_value in attrs:
             if attr_name and attr_name.lower() == "style" and attr_value:
@@ -33,22 +53,70 @@ class LeiHTMLParser(HTMLParser):
                     return True
         return False
 
+    def _append_text(self, text: str):
+        if self._ignore_depth > 0 or not text:
+            return
+        normalized = re.sub(r"[\r\n\t]+", " ", text).replace("\xa0", " ").replace("\x0c", " ")
+        is_strike = self._strike_depth > 0
+        if self._current_block and self._current_block[-1][0] == is_strike:
+            self._current_block[-1] = (is_strike, self._current_block[-1][1] + normalized)
+        else:
+            self._current_block.append((is_strike, normalized))
+
+    def _flush_block(self):
+        if not self._current_block:
+            return
+
+        segments = [
+            (is_strike, re.sub(r" {2,}", " ", text).strip())
+            for is_strike, text in self._current_block
+        ]
+        segments = [(is_strike, text) for is_strike, text in segments if text]
+        self._current_block = []
+
+        if not segments:
+            return
+
+        output_parts: list[str] = []
+        total = len(segments)
+        for idx, (is_strike, text) in enumerate(segments):
+            if not is_strike:
+                output_parts.append(text)
+                continue
+
+            next_visible = ""
+            for j in range(idx + 1, total):
+                if not segments[j][0]:
+                    next_visible = segments[j][1]
+                    break
+
+            if next_visible and self.REVOGACAO_RE.match(next_visible):
+                match_hdr = self.CABECALHO_DISPOSITIVO_RE.match(text)
+                if match_hdr:
+                    output_parts.append(match_hdr.group(1).strip())
+
+        if output_parts:
+            self._lines.append(" ".join(output_parts))
+
     def handle_starttag(self, tag: str, attrs):
         tag = tag.lower()
-        should_ignore = self._is_ignored_element(tag, attrs)
+        is_ignored = tag in self.IGNORED_TAGS
+        is_strike = self._is_strike_element(tag, attrs)
 
         if tag not in self.VOID_TAGS:
-            self._ignore_stack.append((tag, should_ignore))
-            if should_ignore:
+            self._stack.append((tag, is_ignored, is_strike))
+            if is_ignored:
                 self._ignore_depth += 1
+            if is_strike:
+                self._strike_depth += 1
 
         if self._ignore_depth == 0 and tag in self.BLOCK_TAGS:
-            self._parts.append("\n")
+            self._flush_block()
 
     def handle_startendtag(self, tag: str, attrs):
         tag = tag.lower()
         if self._ignore_depth == 0 and tag in self.BLOCK_TAGS:
-            self._parts.append("\n")
+            self._flush_block()
 
     def handle_endtag(self, tag: str):
         tag = tag.lower()
@@ -56,46 +124,46 @@ class LeiHTMLParser(HTMLParser):
             return
 
         # Fecha a tag correspondente no topo ou próxima na pilha (lida com HTML malformado)
-        for idx in range(len(self._ignore_stack) - 1, -1, -1):
-            open_tag, was_ignored = self._ignore_stack[idx]
+        for idx in range(len(self._stack) - 1, -1, -1):
+            open_tag, _, _ = self._stack[idx]
             if open_tag == tag:
                 # Remove tudo até a tag correspondente
-                while len(self._ignore_stack) > idx:
-                    _, popped_ignored = self._ignore_stack.pop()
+                while len(self._stack) > idx:
+                    _, popped_ignored, popped_strike = self._stack.pop()
                     if popped_ignored and self._ignore_depth > 0:
                         self._ignore_depth -= 1
+                    if popped_strike and self._strike_depth > 0:
+                        self._strike_depth -= 1
                 break
 
         if self._ignore_depth == 0 and tag in self.BLOCK_TAGS:
-            self._parts.append("\n")
+            self._flush_block()
 
     def handle_data(self, data: str):
-        if self._ignore_depth == 0:
-            self._parts.append(data)
+        self._append_text(data)
 
     def handle_entityref(self, name: str):
         if self._ignore_depth == 0:
             if name.lower() == "nbsp":
-                self._parts.append(" ")
+                self._append_text(" ")
             else:
-                self._parts.append(html.unescape(f"&{name};"))
+                self._append_text(html.unescape(f"&{name};"))
 
     def handle_charref(self, name: str):
         if self._ignore_depth == 0:
             # Trata &#150; (en-dash em Windows-1252, muito comum no Planalto)
             if name == "150":
-                self._parts.append("–")
+                self._append_text("–")
             elif name == "151":
-                self._parts.append("—")
+                self._append_text("—")
             elif name == "160":
-                self._parts.append(" ")
+                self._append_text(" ")
             else:
-                self._parts.append(html.unescape(f"&#{name};"))
+                self._append_text(html.unescape(f"&#{name};"))
 
     def get_text(self) -> str:
-        raw = "".join(self._parts)
-        raw = raw.replace("\r\n", "\n").replace("\r", "\n").replace("\xa0", " ").replace("\x0c", "\n")
-        return raw
+        self._flush_block()
+        return "\n".join(self._lines)
 
 
 def ler_arquivo_html(caminho: Path) -> str:
@@ -223,6 +291,36 @@ def limpar_e_formatar_lei(texto: str) -> str:
         re.IGNORECASE,
     )
 
+    # Padrão para observações legislativas que devem permanecer ligadas ao bloco anterior
+    padrao_obs_item = (
+        r"\(\s*(?:"
+        r"Reda[çc][ãa]o\s+dada|"
+        r"Inclu[íi]d[oa]|"
+        r"Revogad[oa]|"
+        r"Vig[êe]ncia|"
+        r"Vide\b|"
+        r"VETAD[OA]|"
+        r"Suprimid[oa]|"
+        r"Alterad[oa]|"
+        r"Acrescid[oa]|"
+        r"Renumerad[oa]|"
+        r"Produ[çc][ãa]o\s+de\s+efeitos?|"
+        r"Promulga[çc][ãa]o|"
+        r"Regulamento|"
+        r"Mantid[oa]|"
+        r"Rejeitad[oa]|"
+        r"Suspens[ãa]o|"
+        r"Declarad[oa]|"
+        r"Exclu[íi]d[oa]|"
+        r"Restabelecid[oa]|"
+        r"Prorrogad[oa]"
+        r")\b[^)]*\)"
+    )
+    padrao_observacoes_iniciais = re.compile(
+        rf"^(?:{padrao_obs_item}(?:\s*{padrao_obs_item})*)(?:\s*[.:;!?]+)?",
+        re.IGNORECASE,
+    )
+
     # Padrão que identifica final válido de bloco jurídico (inclui "; e" e "; ou")
     padrao_fim_bloco = re.compile(r"(?:[.:;!?]|;\s*(?:e|ou))$", re.IGNORECASE)
 
@@ -240,7 +338,15 @@ def limpar_e_formatar_lei(texto: str) -> str:
         if not buffer:
             buffer = linha_str
         else:
-            if padrao_inicio.match(linha_str) or padrao_fim_bloco.search(buffer):
+            match_obs = padrao_observacoes_iniciais.match(linha_str)
+            if match_obs:
+                obs = match_obs.group(0).strip()
+                resto = linha_str[match_obs.end():].strip()
+                buffer += " " + obs
+                if resto:
+                    linhas_processadas.append(buffer)
+                    buffer = resto
+            elif padrao_inicio.match(linha_str) or padrao_fim_bloco.search(buffer):
                 linhas_processadas.append(buffer)
                 buffer = linha_str
             else:
@@ -291,7 +397,7 @@ def limpar_e_formatar_lei(texto: str) -> str:
 
     # 8. Formatação de Parágrafos, Incisos e Alíneas
     texto_unificado = re.sub(
-        r"^(Parágrafo\s+[Úu]nico\s*[-–—]?|§\s*\d+[º°]?)\s*(.*)$",
+        r"^(Parágrafo\s+[Úuú]nico(?:\.|(?:\s*[-–—]))?|§\s*\d+[º°]?)\s*(.*)$",
         r"* **\1** \2",
         texto_unificado,
         flags=re.MULTILINE,

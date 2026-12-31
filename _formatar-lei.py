@@ -5,12 +5,50 @@ import sys
 from pathlib import Path
 
 
+REVOGACAO_RE = re.compile(r'^\(\s*(?:revogad[oa]|suprimid[oa])\b', re.IGNORECASE)
+CABECALHO_DISPOSITIVO_RE = re.compile(
+    r'^\s*(?:\*\*)?('
+    r'Art\.\s*\d+[º°]?[A-Za-z-]*\.?'
+    r'|Par[áa]grafo\s+[ÚúUu]nico\.?'
+    r'|§\s*\d+[º°]?[A-Za-z-]*\.?'
+    r'|[IVXLCDM]+(?:-[A-Z])?\s*[-–—]'
+    r'|[a-z]\)'
+    r'|\d+\.'
+    r'|(?:T[ÍI]TULO|CAP[ÍI]TULO|LIVRO|SE[ÇC][ÃA]O|SUBSE[ÇC][ÃA]O|PARTE)\s+[IVXLCDM\d]+'
+    r')(?=\s|\*|$)'
+)
+TACHADO_MD_RE = re.compile(r'~~(.*?)~~', re.DOTALL)
+
+
+def remover_tachados_markdown(texto: str) -> str:
+    """Remove trechos tachados em Markdown (~~...~~).
+
+    Quando o trecho tachado começa com um cabeçalho estrutural (ex.: Art. 25., § 1º,
+    Parágrafo único., I -, a)) e é seguido por anotação de revogação/supressão,
+    preserva apenas o cabeçalho para manter claro qual dispositivo foi revogado.
+    """
+    def _substituir(match: re.Match) -> str:
+        conteudo = match.group(1)
+        apos = texto[match.end():].lstrip()
+        if apos and REVOGACAO_RE.match(apos):
+            match_hdr = CABECALHO_DISPOSITIVO_RE.match(conteudo)
+            if match_hdr:
+                cabecalho = re.sub(r'\s+', ' ', match_hdr.group(1)).strip()
+                return f"{cabecalho} "
+        return ""
+
+    return TACHADO_MD_RE.sub(_substituir, texto)
+
+
 def limpar_e_formatar_lei(texto: str) -> str:
     # 1. Normalização inicial de caracteres invisíveis e espaços
     texto = texto.replace('\x0c', '\n').replace('\xa0', ' ')
 
     # 2. Remover hyperlinks mantendo apenas o texto visível [texto](link) -> texto
     texto = re.sub(r'\[([^\]]+)\]\([^\)]+\)', r'\1', texto)
+
+    # 2.5. Remover trechos tachados em Markdown (~~...~~), preservando cabeçalhos revogados
+    texto = remover_tachados_markdown(texto)
 
     # 3. Remover linhas soltas de interface/impressão
     linhas = texto.split('\n')
@@ -95,6 +133,36 @@ def limpar_e_formatar_lei(texto: str) -> str:
         re.IGNORECASE
     )
 
+    # Padrão para observações legislativas que devem permanecer ligadas ao bloco anterior
+    padrao_obs_item = (
+        r'\(\s*(?:'
+        r'Reda[çc][ãa]o\s+dada|'
+        r'Inclu[íi]d[oa]|'
+        r'Revogad[oa]|'
+        r'Vig[êe]ncia|'
+        r'Vide\b|'
+        r'VETAD[OA]|'
+        r'Suprimid[oa]|'
+        r'Alterad[oa]|'
+        r'Acrescid[oa]|'
+        r'Renumerad[oa]|'
+        r'Produ[çc][ãa]o\s+de\s+efeitos?|'
+        r'Promulga[çc][ãa]o|'
+        r'Regulamento|'
+        r'Mantid[oa]|'
+        r'Rejeitad[oa]|'
+        r'Suspens[ãa]o|'
+        r'Declarad[oa]|'
+        r'Exclu[íi]d[oa]|'
+        r'Restabelecid[oa]|'
+        r'Prorrogad[oa]'
+        r')\b[^)]*\)'
+    )
+    padrao_observacoes_iniciais = re.compile(
+        rf'^(?:{padrao_obs_item}(?:\s*{padrao_obs_item})*)(?:\s*[.:;!?]+)?',
+        re.IGNORECASE
+    )
+
     # Padrão que identifica final válido de bloco jurídico (inclui "; e" e "; ou")
     padrao_fim_bloco = re.compile(r'(?:[.:;!?]|;\s*(?:e|ou))$', re.IGNORECASE)
 
@@ -112,9 +180,17 @@ def limpar_e_formatar_lei(texto: str) -> str:
         if not buffer:
             buffer = linha_str
         else:
+            match_obs = padrao_observacoes_iniciais.match(linha_str)
+            if match_obs:
+                obs = match_obs.group(0).strip()
+                resto = linha_str[match_obs.end():].strip()
+                buffer += " " + obs
+                if resto:
+                    linhas_processadas.append(buffer)
+                    buffer = resto
             # Inicia novo bloco se a linha atual for um elemento estrutural
             # OU se o buffer anterior já encerrou uma frase/item (incluindo "; e" / "; ou")
-            if padrao_inicio.match(linha_str) or padrao_fim_bloco.search(buffer):
+            elif padrao_inicio.match(linha_str) or padrao_fim_bloco.search(buffer):
                 linhas_processadas.append(buffer)
                 buffer = linha_str
             else:
@@ -127,7 +203,7 @@ def limpar_e_formatar_lei(texto: str) -> str:
 
     # 7. Aplicação dos Cabeçalhos Markdown (H1 a H6)
     texto_unificado = re.sub(
-        r'^(LEI\s+(?:ORGÂNICA|Nº|COMPLEMENTAR).*)$',
+        r'^((?:LEI|PORTARIA)\s+(?:ORGÂNICA|GM/MS|N[º°o]|COMPLEMENTAR).*)$',
         r'# \1',
         texto_unificado,
         flags=re.MULTILINE | re.IGNORECASE
@@ -165,7 +241,7 @@ def limpar_e_formatar_lei(texto: str) -> str:
 
     # 8. Formatação de Parágrafos, Incisos e Alíneas
     texto_unificado = re.sub(
-        r'^(Parágrafo\s+[Úuú]nico\s*[-–—]?|§\s*\d+º?)\s*(.*)$',
+        r'^(Parágrafo\s+[Úuú]nico(?:\.|(?:\s*[-–—]))?|§\s*\d+[º°]?)\s*(.*)$',
         r'* **\1** \2',
         texto_unificado,
         flags=re.MULTILINE
